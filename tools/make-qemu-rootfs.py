@@ -97,10 +97,76 @@ exec /bin/sleep 3600
 '''
 
 
+POWER_STORAGE = b'''#!/bin/sh
+set -eu
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    [ ! -b /dev/vda ] || break
+    /bin/sleep 0.1
+done
+/bin/mount -t ext4 /dev/vda /persist || { echo STRAZH_QEMU_FAIL: data mount; exit 1; }
+/bin/mkdir -p '/persist/nested test'
+/bin/mount -t tmpfs tmpfs '/persist/nested test' || exit 1
+: > /run/storage-ready
+exec /bin/sleep 3600
+'''
+
+POWER_WRITER = b'''#!/bin/sh
+set -eu
+until [ -e /run/storage-ready ]; do /bin/sleep 0.1; done
+save() {
+    [ -e /run/client-stopped ] || { echo STRAZH_QEMU_FAIL: dependency stopped early; exit 1; }
+    printf '%s\\n' 'strazh-durable-data' > /persist/data
+    echo STRAZH_QEMU_WRITER_FLUSHED
+    exit 0
+}
+trap save TERM
+: > /run/writer-ready
+while :; do /bin/sleep 1; done
+'''
+
+POWER_CLIENT = b'''#!/bin/sh
+set -eu
+until [ -e /run/writer-ready ]; do /bin/sleep 0.1; done
+finish() {
+    /bin/sleep 0.3
+    : > /run/client-stopped
+    exit 0
+}
+trap finish TERM
+: > /run/client-ready
+while :; do /bin/sleep 1; done
+'''
+
+POWER_PROBE = b'''#!/bin/sh
+set -eu
+fail() { echo "STRAZH_QEMU_FAIL: $*"; exit 1; }
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if [ -e /run/client-ready ] && [ -e /run/stubborn-ready ]; then break; fi
+    /bin/sleep 0.1
+done
+[ -e /run/client-ready ] && [ -e /run/stubborn-ready ] || fail readiness
+/bin/grep -qx myinit /proc/1/comm || fail pid1
+if [ -e /persist/data ]; then
+    /bin/grep -qx 'strazh-durable-data' /persist/data || fail persisted-data
+    echo STRAZH_QEMU_SECOND_BOOT
+    /bin/svctl poweroff || fail poweroff
+else
+    echo STRAZH_QEMU_FIRST_BOOT
+    trap '' TERM
+    /bin/svctl ACTION || fail requested-action
+    if /bin/svctl ALTERNATE; then fail competing-request; fi
+fi
+exec /bin/sleep 3600
+'''
+
+
 def main():
-    if len(sys.argv) != 4:
-        sys.exit('usage: make-qemu-rootfs.py BUILD_DIR STATIC_BUSYBOX OUTPUT.cpio.gz')
-    build, busybox, output = map(Path, sys.argv[1:])
+    if len(sys.argv) not in (4, 5) or (len(sys.argv) == 5 and sys.argv[4] not in
+                                         ('shutdown', 'poweroff', 'reboot', 'busy')):
+        sys.exit('usage: make-qemu-rootfs.py BUILD_DIR STATIC_BUSYBOX OUTPUT.cpio.gz '
+                 '[shutdown|poweroff|reboot|busy]')
+    build, busybox, output = map(Path, sys.argv[1:4])
+    action = sys.argv[4] if len(sys.argv) == 5 else None
     entries = []
     for directory in ['bin', 'etc', 'etc/myinit', 'etc/sv', 'etc/sv/alpha',
                       'etc/sv/beta', 'etc/sv/probe', 'etc/sv/stubborn',
@@ -125,6 +191,37 @@ def main():
     entries.append(('etc/sv/probe/after', stat.S_IFREG | 0o644, b'beta\n', 0, 0))
     entries.append(('etc/sv/probe/run', stat.S_IFREG | 0o755, PROBE, 0, 0))
     entries.append(('etc/sv/stubborn/run', stat.S_IFREG | 0o755, STUBBORN, 0, 0))
+    if action:
+        entries = [entry for entry in entries if entry[0] not in
+                   ('etc/sv/probe/run', 'etc/sv/probe/after')]
+        storage = POWER_STORAGE
+        applets = ['mkdir', 'mount']
+        if action == 'busy':
+            applets += ['dd', 'chmod', 'mkswap', 'swapon']
+            storage = storage.replace(b': > /run/storage-ready', b'''
+/bin/dd if=/dev/zero of=/persist/swap bs=1048576 count=8
+/bin/chmod 0600 /persist/swap
+/bin/mkswap /persist/swap
+/bin/swapon /persist/swap
+: > /run/storage-ready''')
+        for applet in applets:
+            entries.append(('bin/' + applet, stat.S_IFLNK | 0o777, b'busybox', 0, 0))
+        entries.append(('persist', stat.S_IFDIR | 0o755, b'', 0, 0))
+        for name, script, after in [
+            ('storage', storage, None),
+            ('writer', POWER_WRITER, 'storage'),
+            ('client', POWER_CLIENT, 'writer'),
+            ('probe', POWER_PROBE.replace(b'ACTION', (action if action != 'busy' else 'poweroff').encode())
+                                 .replace(b'ALTERNATE', b'poweroff' if action == 'reboot' else b'reboot'),
+             'client'),
+        ]:
+            directory = 'etc/sv/' + name
+            if name != 'probe':
+                entries.append((directory, stat.S_IFDIR | 0o755, b'', 0, 0))
+            entries.append((directory + '/run', stat.S_IFREG | 0o755, script, 0, 0))
+            if after:
+                entries.append((directory + '/after', stat.S_IFREG | 0o644,
+                                (after + '\n').encode(), 0, 0))
     entries.sort(key=lambda entry: entry[0])
     entries.append(('TRAILER!!!', 0, b'', 0, 0))
     with output.open('wb') as file:

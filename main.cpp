@@ -1,4 +1,5 @@
-#include "linux_support.h"
+#include "power_control.h"
+#include "shutdown.h"
 #include <cstring>
 #include <exception>
 
@@ -6,13 +7,13 @@ namespace {
 using namespace strazh;
 constexpr long long kBootTimeoutMs = 30000;
 constexpr long long kShutdownGraceMs = 8000;
+constexpr long long kManagerShutdownMs = 30000;
 constexpr long long kKillGraceMs = 1000;
 
 int finish(int result) {
     if (getpid() != 1)
         return result;
-    // Exiting PID 1 panics the kernel. Until filesystem teardown and poweroff
-    // are implemented, remain quiescent and keep reaping, including on failure.
+    // Exiting PID 1 panics the kernel. Stay available for child reaping.
     std::fprintf(stderr, "[myinit] %s; PID 1 remains in reap-only mode\n",
                  result ? "boot/runtime failure" : "shutdown complete");
     sigset_t mask;
@@ -30,7 +31,7 @@ int finish(int result) {
     }
 }
 
-int run(int argc, char **argv) {
+int run(int argc, char **argv, PowerAction &action) {
     const bool test = argc > 1 && std::strcmp(argv[1], "--test") == 0;
     if ((getpid() != 1 && !test) || (test && (getpid() == 1 || argc != 5)) || (!test && argc > 4)) {
         std::fprintf(stderr, "usage: myinit [STAGE1 [SUPERVISOR [SERVICES]]] (PID 1 only)\n"
@@ -59,6 +60,7 @@ int run(int argc, char **argv) {
     }
     watch_exec(epfd.get(), early.exec_error);
     Child manager;
+    Fd power;
     bool booted = false, stopping = false, killed = false;
     int result = 0;
     const long long boot_deadline = now_ms() + kBootTimeoutMs;
@@ -70,7 +72,8 @@ int run(int argc, char **argv) {
         if (stopping)
             return;
         stopping = true;
-        shutdown_deadline = now_ms() + kShutdownGraceMs;
+        power.reset();
+        shutdown_deadline = now_ms() + (manager.pid > 0 ? kManagerShutdownMs : kShutdownGraceMs);
         signal_child_group(early.pid, SIGTERM);
         signal_pid(manager.pid, SIGTERM);
         if (early.pid > 0)
@@ -88,6 +91,18 @@ int run(int argc, char **argv) {
         const int n = epoll_wait(epfd.get(), events, 4, more_children ? 0 : wait_timeout(deadline));
         if (n < 0 && errno != EINTR)
             throw std::runtime_error("epoll_wait failed");
+        if (power.get() >= 0) {
+            char command = 0;
+            const ssize_t received = recv(power.get(), &command, sizeof(command), MSG_TRUNC);
+            const auto request = static_cast<PowerAction>(command);
+            if (received == 1 &&
+                (request == PowerAction::poweroff || request == PowerAction::reboot)) {
+                action = request;
+                shutdown();
+            } else if (received == 0 || (received < 0 && errno != EINTR && errno != EAGAIN)) {
+                power.reset();
+            }
+        }
         signalfd_siginfo info{};
         for (int count = 0; count < 64; ++count) {
             const ssize_t r = read(sfd.get(), &info, sizeof(info));
@@ -143,6 +158,8 @@ int run(int argc, char **argv) {
                 }
             } else if (pid == manager.pid) {
                 manager.pid = -1;
+                if (stopping && !killed)
+                    shutdown_deadline = std::min(shutdown_deadline, now_ms() + kShutdownGraceMs);
                 if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
                     result = 1;
                 if (!stopping) {
@@ -165,7 +182,18 @@ int run(int argc, char **argv) {
             shutdown();
         }
         if (!stopping && booted && manager.pid < 0) {
-            manager = spawn(supervisor, services);
+            Fd peer;
+            if (!test) {
+                int endpoints[2];
+                if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0,
+                               endpoints) < 0)
+                    throw std::runtime_error("cannot create PID 1 control channel");
+                power.reset(endpoints[0]);
+                peer.reset(endpoints[1]);
+                if (!epoll_add(epfd.get(), power.get()))
+                    throw std::runtime_error("cannot watch PID 1 control channel");
+            }
+            manager = spawn(supervisor, services, nullptr, peer.get(), kPowerFdEnv);
             if (manager.pid < 0) {
                 std::perror("spawn supervisor");
                 result = 1;
@@ -208,7 +236,10 @@ int run(int argc, char **argv) {
 int main(int argc, char **argv) {
     int result = 1;
     try {
-        result = run(argc, argv);
+        PowerAction action = PowerAction::none;
+        result = run(argc, argv, action);
+        if (result == 0 && action != PowerAction::none)
+            result = complete_power_action(action);
     } catch (const std::exception &e) {
         std::fprintf(stderr, "[myinit] fatal: %s\n", e.what());
     }

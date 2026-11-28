@@ -33,7 +33,7 @@ foreach(sanitizer ASAN UBSAN)
     endif()
 endforeach()
 
-add_executable(myinit main.cpp)
+add_executable(myinit main.cpp shutdown.cpp)
 add_executable(stage1 stage1.cpp)
 add_executable(supervisor supervisor.cpp)
 add_executable(svctl svctl.cpp)

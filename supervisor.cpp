@@ -1,4 +1,5 @@
 #include "control_socket.h"
+#include "power_control.h"
 #include <dirent.h>
 #include <deque>
 #include <map>
@@ -11,6 +12,7 @@ using namespace strazh;
 
 constexpr long long kShutdownGraceMs = 5000;
 constexpr long long kKillGraceMs = 1000;
+constexpr long long kOrderedShutdownMs = 24000;
 constexpr long long kExecTimeoutMs = 30000;
 constexpr unsigned kFailureLimit = 5;
 
@@ -274,8 +276,25 @@ std::string build_status_report(const std::vector<ServiceState> &services,
     return out;
 }
 
+struct PowerRequest {
+    Fd socket = inherited_power_socket();
+    bool queued = false;
+
+    std::string send(PowerAction action) {
+        if (socket.get() < 0)
+            return "ERR system control requires Strazh PID 1\n";
+        const char command = static_cast<char>(action);
+        if (send_bytes(socket.get(), &command, sizeof(command)) !=
+            static_cast<ssize_t>(sizeof(command)))
+            return "ERR cannot contact PID 1\n";
+        queued = true;
+        return "OK\n";
+    }
+};
+
 std::string handle_command(const std::string &line, std::vector<ServiceState> &services,
-                           const std::map<std::string, size_t> &index, bool shutting_down) {
+                           const std::map<std::string, size_t> &index, bool shutting_down,
+                           PowerRequest *power = nullptr) {
     for (char c : line)
         if (static_cast<unsigned char>(c) < 32 && c != '\t')
             return "ERR invalid request bytes\n";
@@ -284,13 +303,21 @@ std::string handle_command(const std::string &line, std::vector<ServiceState> &s
     in >> cmd >> name >> extra;
     if (cmd == "status" && name.empty())
         return build_status_report(services, index);
+    const auto action = power_action(cmd);
+    if (action != PowerAction::none) {
+        if (!name.empty())
+            return "ERR expected shutdown|poweroff|reboot\n";
+        if (shutting_down || (power && power->queued))
+            return "ERR shutdown already requested\n";
+        return power ? power->send(action) : "ERR system control requires Strazh PID 1\n";
+    }
     if ((cmd != "start" && cmd != "stop" && cmd != "restart") || !valid_name(name) ||
         !extra.empty())
         return "ERR expected status or start|stop|restart NAME\n";
     const auto it = index.find(name);
     if (it == index.end())
         return "ERR unknown service\n";
-    if (shutting_down)
+    if (shutting_down || (power && power->queued))
         return "ERR supervisor is shutting down\n";
     auto &svc = services[it->second];
     if (cmd == "stop") {
@@ -466,6 +493,7 @@ int run(int argc, char **argv) {
     Fd directory_lock(open(services_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (directory_lock.get() < 0 || flock(directory_lock.get(), LOCK_EX | LOCK_NB) < 0)
         throw std::runtime_error("services directory is already supervised or inaccessible");
+    PowerRequest power;
     auto services = resolve_order(discover_services(services_dir));
     ChildReaper cleanup;
     struct GroupCleanup {
@@ -498,17 +526,21 @@ int run(int argc, char **argv) {
     bool shutting_down = false, killed = false;
     int result = 0;
     long long shutdown_deadline = 0;
+    long long orphan_term_deadline = 0;
+    std::vector<bool> waiting_for_dependents;
     long long accept_resume_ms = 0;
     std::set<pid_t> term_sent;
     auto shutdown = [&] {
         if (shutting_down)
             return;
         shutting_down = true;
-        shutdown_deadline = now_ms() + kShutdownGraceMs;
+        const auto now = now_ms();
+        shutdown_deadline = now + kOrderedShutdownMs;
+        orphan_term_deadline = now + kShutdownGraceMs;
+        waiting_for_dependents.resize(services.size());
         for (auto it = services.rbegin(); it != services.rend(); ++it) {
             if (it->pid && !it->reaped)
                 it->manual_action = true;
-            request_stop(*it, shutdown_deadline);
         }
     };
     auto check_critical = [&] {
@@ -602,7 +634,7 @@ int run(int argc, char **argv) {
             bool close_client = now_ms() >= client.deadline || (events[i].events & EPOLLERR) != 0;
             if (!close_client) {
                 close_client = !pump_client(client, [&](const std::string &line) {
-                    return handle_command(line, services, index, shutting_down);
+                    return handle_command(line, services, index, shutting_down, &power);
                 });
                 if (!close_client && !client.output.empty()) {
                     epoll_event ev{};
@@ -628,7 +660,7 @@ int run(int argc, char **argv) {
         }
         if (accept_resume_ms)
             deadline = std::min(deadline, accept_resume_ms);
-        if (!shutting_down) {
+        if (!shutting_down && !power.queued) {
             deadline = std::min(deadline, start_services(services, index, pids, epfd.get()));
             check_critical();
         }
@@ -636,14 +668,27 @@ int run(int argc, char **argv) {
         if (shutting_down) {
             if (pids.empty() && reaped == Reap::empty)
                 return result;
-            if (now_ms() >= shutdown_deadline) {
-                if (killed) {
-                    std::fprintf(stderr, "[supervisor] SIGKILL deadline exceeded\n");
-                    return 1;
-                }
+            const auto now = now_ms();
+            if (now >= shutdown_deadline + kKillGraceMs) {
+                std::fprintf(stderr, "[supervisor] shutdown deadline exceeded\n");
+                return 1;
+            }
+            const auto release_waiters = shutdown_deadline - kShutdownGraceMs;
+            std::fill(waiting_for_dependents.begin(), waiting_for_dependents.end(), false);
+            for (size_t i = services.size(); i-- > 0;) {
+                auto &svc = services[i];
+                if (!waiting_for_dependents[i] || now >= release_waiters)
+                    request_stop(svc, std::min(now + kShutdownGraceMs, shutdown_deadline));
+                if (svc.stopping)
+                    deadline = std::min(deadline, svc.stop_deadline_ms);
+                if (svc.pid || waiting_for_dependents[i])
+                    for (const auto &dependency : svc.after)
+                        waiting_for_dependents[index.at(dependency)] = true;
+            }
+
+            if (!killed && now >= orphan_term_deadline) {
                 killed = true;
                 term_sent.clear();
-                shutdown_deadline = now_ms() + kKillGraceMs;
             }
             for (pid_t child : children()) {
                 const pid_t group = getpgid(child);
@@ -655,7 +700,8 @@ int run(int argc, char **argv) {
                 if (!managed && term_sent.insert(child).second)
                     signal_pid(child, killed ? SIGKILL : SIGTERM);
             }
-            deadline = std::min({deadline, shutdown_deadline, now_ms() + kAdoptionCheckMs});
+            deadline =
+                std::min({deadline, shutdown_deadline + kKillGraceMs, now + kAdoptionCheckMs});
         }
     }
 }

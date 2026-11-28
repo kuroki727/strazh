@@ -47,18 +47,25 @@ Unexpected supervisor exit is fatal: PID 1 stops adopted children and does not
 restart over potentially surviving services. This avoids duplicate instances and
 supervisor restart loops; automatic supervisor recovery is deferred.
 
-TERM and INT both request shutdown. The supervisor sends TERM to service groups
-in reverse dependency order, with a shared five-second grace period. Group
-members keep that grace period even if their leader exits early. The supervisor
-then sends KILL where needed and allows one second for reaping. An explicit
-stop or restart uses the same per-group deadlines. PID 1 allows eight seconds
-for graceful shutdown, then one second after KILL. Final exception cleanup can take another
-second. No blocking waitpid is used. Unkillable kernel tasks produce an error;
-these are deadlines for userspace policy, not real-time kernel guarantees.
+The supervisor stops service groups in reverse dependency order. It waits for
+a dependent group to disappear before sending TERM to its prerequisites. Each
+group gets up to five seconds before KILL and one further second for reaping.
+After 19 seconds, any groups still waiting receive TERM in reverse order
+under the remaining shared grace period. PID 1 gives the supervisor up to 30
+seconds, then kills it if necessary and cleans up adopted children.
 
-After shutdown or boot failure, **real PID 1 remains alive and reaps children**.
-Physical poweroff/reboot, filesystem unmounting and an emergency console are not
-implemented. In explicit host test mode, `myinit` returns success or failure.
+Explicit system power requests are relayed to PID 1 over a private socket.
+After successful service and child cleanup, a bounded filesystem worker
+syncs and unmounts visible mounts from children to parents. A persistent root
+is remounted read-only. PID 1 invokes the Linux power operation only after
+the worker succeeds. Busy mounts, sync errors and unkillable tasks leave PID
+1 alive in reap-only mode and emit a diagnostic. Teardown may already have
+unmounted some filesystems at that point.
+
+TERM and INT sent directly to PID 1 retain the service-only shutdown behavior.
+Boot or runtime failures also leave real PID 1 in reap-only mode. In host test
+mode, `myinit` returns its status and exposes no power channel. See the
+[shutdown design and validation](docs/SHUTDOWN.md).
 
 ## Building
 
@@ -172,6 +179,9 @@ svctl status
 svctl stop example
 svctl start example
 svctl restart example
+svctl shutdown
+svctl poweroff
+svctl reboot
 STRAZH_SOCKET=/absolute/private/control.sock svctl status
 ```
 
@@ -184,6 +194,11 @@ already enabled service's crash delay. `stop` disables automatic restart.
 `restart` explicitly resets the delay and waits for old-process cleanup before
 spawning. Repeated commands do not extend the stop deadline. Unknown services,
 invalid syntax and mutations during shutdown return `ERR`.
+
+Use `shutdown` or `poweroff` to turn off the system and `reboot` to restart it.
+The first accepted request locks the action. `OK` acknowledges queueing by the
+supervisor. Completion or failure appears on the system console. These
+commands require a supervisor started by Strazh PID 1.
 
 Exit codes: **0** successful response, **1** server/transport/protocol failure,
 **2** invalid CLI usage.
@@ -266,6 +281,9 @@ leaders, but Linux clears this setting on some credential changes; it is not
 complete descendant containment. A standalone supervisor forcibly killed with
 SIGKILL cannot run cleanup; PID 1 performs adoption cleanup in the intended
 architecture. Uninterruptible kernel tasks may outlive a shutdown deadline.
+A failed power operation requires external recovery. Active swap files or
+other kernel holders can keep mounts busy. Strazh does not deactivate swap,
+manage storage stacks, or provide an emergency console.
 
 ## Roadmap
 

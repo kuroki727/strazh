@@ -1,4 +1,5 @@
 #include "control_socket.h"
+#include "power_control.h"
 #include <poll.h>
 #include <cstdlib>
 
@@ -57,7 +58,7 @@ int run(int argc, char **argv) {
     if (argc < 2)
         return 2;
     const std::string verb = argv[1];
-    if (!((verb == "status" && argc == 2) ||
+    if (!(((verb == "status" || power_action(verb) != PowerAction::none) && argc == 2) ||
           ((verb == "start" || verb == "stop" || verb == "restart") && argc == 3 &&
            valid_name(argv[2]))))
         return 2;
@@ -89,7 +90,8 @@ int main(int argc, char **argv) {
     try {
         const int result = run(argc, argv);
         if (result == 2)
-            std::fprintf(stderr, "usage: svctl status | start NAME | stop NAME | restart NAME\n");
+            std::fprintf(stderr, "usage: svctl status | start NAME | stop NAME | restart NAME | "
+                                 "shutdown | poweroff | reboot\n");
         return result;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "svctl: %s\n", e.what());

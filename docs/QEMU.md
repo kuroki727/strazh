@@ -60,7 +60,7 @@ forcibly stopped and reaped. The probe emits `STRAZH_QEMU_PASS` and signals its
 VM's PID 1 to shut down. The runner requires both the PASS marker and
 PID 1's successful reap-only shutdown message. It fails on a FAIL marker, kernel
 panic, premature QEMU exit, or a 120-second timeout. It then terminates QEMU
-because Strazh does not yet issue a physical poweroff syscall.
+because direct TERM selects service-only shutdown.
 
 ## Manual fault testing
 
@@ -79,3 +79,28 @@ fixture or its packer:
 These scenarios require further VM instrumentation for unattended assertions;
 the smoke runner covers the basic successful boot path. A successful smoke test
 alone is not evidence of production readiness or complete hardware support.
+
+## Power operations with a disposable disk
+
+Use a kernel with the virtio PCI transport, virtio block and ext4 built in.
+The host needs e2fsprogs for mkfs, debugfs and e2fsck. The guest's static
+BusyBox also needs `mount` and `mkdir`. The busy-mount test uses `dd`, `chmod`,
+`mkswap` and `swapon` and requires kernel swap support.
+
+```sh
+for action in shutdown poweroff reboot busy; do
+    python3 tools/make-qemu-rootfs.py build-static /path/to/busybox-static \
+        "/tmp/strazh-$action.cpio.gz" "$action"
+    python3 tools/qemu-power.py /path/to/bzImage "/tmp/strazh-$action.cpio.gz" "$action"
+done
+```
+
+The runner creates a fresh 32 MiB ext4 image for each test. The VM verifies
+reverse dependency shutdown, rejection of a competing action, and SIGKILL of a
+TERM-ignoring service. The writer only saves its data after its dependent
+exits. The runner requires nested mount removal before its parent, kernel
+poweroff and an intact payload checked offline with debugfs and e2fsck.
+For reboot, the guest must boot a second time, read its saved payload and
+then power off. In the busy test the guest pins ext4 with an active swap file,
+and the runner checks the unmount error and PID 1's reap-only fallback.
+The runner then stops its disposable QEMU process.

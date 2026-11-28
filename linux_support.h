@@ -12,6 +12,7 @@
 #include <chrono>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <string>
 #include <stdexcept>
@@ -130,7 +131,8 @@ struct Child {
     Fd exec_error;
 };
 
-inline Child spawn(const char *path, const char *arg = nullptr, const char *cwd = nullptr) {
+inline Child spawn(const char *path, const char *arg = nullptr, const char *cwd = nullptr,
+                   int inherited_fd = -1, const char *fd_variable = nullptr) {
     int pipefd[2];
     if (pipe2(pipefd, O_CLOEXEC | O_NONBLOCK) < 0)
         return {};
@@ -148,6 +150,16 @@ inline Child spawn(const char *path, const char *arg = nullptr, const char *cwd 
             while (write(write_end.get(), &error, sizeof(error)) < 0 && errno == EINTR) {
             }
             _exit(127);
+        }
+        if (inherited_fd >= 0) {
+            char value[32];
+            std::snprintf(value, sizeof(value), "%d", inherited_fd);
+            if (fcntl(inherited_fd, F_SETFD, 0) < 0 || setenv(fd_variable, value, 1) < 0) {
+                const int error = errno;
+                while (write(write_end.get(), &error, sizeof(error)) < 0 && errno == EINTR) {
+                }
+                _exit(127);
+            }
         }
         if (arg)
             execl(path, path, arg, static_cast<char *>(nullptr));

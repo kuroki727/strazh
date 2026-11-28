@@ -456,6 +456,33 @@ class Integration(unittest.TestCase):
         eventually(lambda: idle.recv(1024) == b'', timeout=4)
         h.stop()
 
+    def test_host_supervisor_rejects_system_power_commands(self):
+        h = self.h
+        h.service('worker')
+        self.running('worker')
+        for verb in ('shutdown', 'poweroff', 'reboot'):
+            self.assertIn('requires Strazh PID 1', h.cli(verb, expected=1))
+            h.cli(verb, 'extra', expected=2)
+        self.assertIn('worker: running', h.cli('status'))
+        h.stop()
+
+    def test_shutdown_waits_for_dependent_before_signaling_prerequisite(self):
+        h = self.h
+        prerequisite = h.service('prerequisite')
+        dependent = h.service('dependent', 'grace', after='prerequisite')
+        run = prerequisite / 'run'
+        run.unlink()
+        run.write_text("""#!/bin/sh
+trap 'if test -e ../dependent/terms; then : > ordered; fi; exit' TERM
+: > term-ready
+while :; do /bin/sleep 1; done
+""")
+        run.chmod(0o700)
+        self.running()
+        eventually(lambda: all((p / 'term-ready').exists() for p in (prerequisite, dependent)))
+        h.stop()
+        self.assertTrue((prerequisite / 'ordered').exists())
+
     def test_graceful_shutdown_sends_single_term(self):
         h = self.h
         path = h.service('grace', 'grace')
