@@ -304,6 +304,35 @@ class Integration(unittest.TestCase):
         self.assertIn('backoff_ms=4000', h.cli('status'))
         h.stop()
 
+    def test_restart_budget_latches_until_explicit_restart(self):
+        h = self.h
+        service = h.service('crash', 'exit')
+        h.service('dependent', after='crash')
+        self.running()
+        eventually(lambda: 'crash: failed' in h.cli('status'), timeout=10)
+        self.assertEqual(len(h.events('crash')), 5)
+        h.cli('start', 'crash')
+        self.assertIn('crash: failed', h.cli('status'))
+        self.assertEqual(len(h.events('crash')), 5)
+        (service / 'mode').write_text('hold')
+        h.cli('restart', 'crash')
+        eventually(lambda: len(h.events('crash')) == 6 and
+                   'dependent: running' in h.cli('status'))
+        h.stop()
+
+    def test_critical_restart_exhaustion_stops_init(self):
+        h = self.h
+        (h.service('critical', 'exit') / 'critical').touch()
+        peer = h.service('peer', 'grace')
+        p = h.start([str(BIN / 'myinit'), '--test', '/bin/true',
+                     str(BIN / 'supervisor'), str(h.services)])
+        h.wait_socket()
+        eventually(lambda: (peer / 'term-ready').exists())
+        self.assertEqual(p.wait(timeout=12), 1)
+        self.assertEqual(len(h.events('critical')), 5)
+        self.assertEqual((peer / 'terms').read_text(), '1')
+        self.assertFalse(h.sock.exists())
+
     def test_failed_exec_blocks_dependents(self):
         h = self.h
         bad = h.service('bad')
@@ -346,11 +375,24 @@ class Integration(unittest.TestCase):
         svc = h.service('tree', 'tree')
         self.running('tree')
         eventually(lambda: (svc / 'descendants').exists())
+        time.sleep(0.1)
         child = int((svc / 'descendants').read_text())
+        start = time.monotonic()
         h.cli('stop', 'tree')
-        eventually(lambda: 'tree: disabled' in h.cli('status'))
-        self.assertFalse(alive(child))
+        eventually(lambda: 'tree: disabled' in h.cli('status'), timeout=7)
+        self.assertGreaterEqual(time.monotonic() - start, 4.8)
+        self.assertFalse(Path('/proc/%d' % child).exists())
         h.stop()
+
+    def test_adopted_group_member_keeps_term_grace(self):
+        h = self.h
+        svc = h.service('tree', 'tree-grace')
+        self.running('tree')
+        eventually(lambda: (svc / 'term-ready').exists() and (svc / 'descendants').exists())
+        child = int((svc / 'descendants').read_text())
+        h.stop()
+        self.assertEqual((svc / 'terms').read_text(), '1')
+        self.assertFalse(Path('/proc/%d' % child).exists())
 
     def test_manual_restart_kills_term_ignoring_service(self):
         h = self.h
@@ -418,7 +460,7 @@ class Integration(unittest.TestCase):
         h = self.h
         path = h.service('grace', 'grace')
         self.running('grace')
-        time.sleep(0.1)
+        eventually(lambda: (path / 'term-ready').exists())
         h.stop()
         self.assertEqual((path / 'terms').read_text(), '1')
 

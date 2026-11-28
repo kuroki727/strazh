@@ -4,6 +4,25 @@
 namespace {
 volatile sig_atomic_t term_count = 0;
 void count_term(int) { ++term_count; }
+
+int wait_for_term() {
+    sigset_t blocked, original;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGTERM);
+    if (sigprocmask(SIG_BLOCK, &blocked, &original) < 0)
+        return 95;
+    signal(SIGTERM, count_term);
+    std::ofstream("term-ready") << '\n';
+    while (!term_count)
+        sigsuspend(&original);
+    if (sigprocmask(SIG_SETMASK, &original, nullptr) < 0)
+        return 96;
+    timespec delay{0, 200000000};
+    while (nanosleep(&delay, &delay) < 0 && errno == EINTR) {
+    }
+    std::ofstream("terms") << term_count;
+    return 0;
+}
 } // namespace
 
 int main() {
@@ -28,26 +47,11 @@ int main() {
         return 93;
     if (mode == "exit")
         return 7;
-    if (mode == "grace") {
-        sigset_t blocked, original;
-        sigemptyset(&blocked);
-        sigaddset(&blocked, SIGTERM);
-        if (sigprocmask(SIG_BLOCK, &blocked, &original) < 0)
-            return 95;
-        signal(SIGTERM, count_term);
-        while (!term_count)
-            sigsuspend(&original);
-        if (sigprocmask(SIG_SETMASK, &original, nullptr) < 0)
-            return 96;
-        timespec delay{0, 200000000};
-        while (nanosleep(&delay, &delay) < 0 && errno == EINTR) {
-        }
-        std::ofstream("terms") << term_count;
-        return 0;
-    }
+    if (mode == "grace")
+        return wait_for_term();
     if (mode == "ignore")
         signal(SIGTERM, SIG_IGN);
-    if (mode == "tree" || mode == "orphan" || mode == "churn") {
+    if (mode == "tree" || mode == "tree-grace" || mode == "orphan" || mode == "churn") {
         const int count = mode == "churn" ? 48 : 1;
         for (int i = 0; i < count; ++i) {
             const pid_t child = fork();
@@ -56,6 +60,8 @@ int main() {
             if (child == 0) {
                 if (mode == "churn")
                     _exit(0);
+                if (mode == "tree-grace")
+                    _exit(wait_for_term());
                 signal(SIGTERM, SIG_IGN);
                 for (;;)
                     pause();

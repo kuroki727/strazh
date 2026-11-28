@@ -29,6 +29,7 @@ struct Fixture {
     std::vector<ServiceState> services;
     std::map<std::string, size_t> index;
     std::map<pid_t, size_t> pids;
+    std::set<pid_t> term_sent;
     explicit Fixture(std::string executable) : helper(std::move(executable)) {
         char path[] = "/tmp/strazh-core-XXXXXX";
         const char *dir = mkdtemp(path);
@@ -38,7 +39,7 @@ struct Fixture {
     }
     ~Fixture() {
         for (auto &svc : services)
-            signal_group(svc.pid, SIGKILL);
+            kill_service_group(svc);
         { ChildReaper cleanup; }
         std::filesystem::remove_all(root);
     }
@@ -58,7 +59,7 @@ struct Fixture {
             index[services[i].name] = i;
     }
     void tick() {
-        check(reap_services(services, pids), "reap failure");
+        reap_services(services, pids, term_sent);
         update_services(services);
         start_services(services, index, pids);
     }
@@ -113,6 +114,9 @@ void discovery(const std::string &helper) {
     expect_error([&] { resolve_order(discover_services(f.root)); });
     std::filesystem::remove(f.root + "/a/after");
     check(mkfifo((f.root + "/a/after").c_str(), 0600) == 0, "mkfifo");
+    expect_error([&] { discover_services(f.root); });
+    std::filesystem::remove(f.root + "/a/after");
+    std::ofstream(f.root + "/a/after") << std::string(65537, '\n');
     expect_error([&] { discover_services(f.root); });
     expect_error([&] { discover_services(f.root + "/missing"); });
 }
@@ -197,6 +201,35 @@ void failed_exec_and_fork(const std::string &helper) {
           "resource failure spins");
 }
 
+void exec_timeout(const std::string &helper) {
+    Fixture f(helper);
+    f.add("pending");
+    f.add("dependent", "hold", "pending");
+    f.load();
+    int pipefd[2];
+    check(pipe2(pipefd, O_CLOEXEC | O_NONBLOCK) == 0, "exec pipe");
+    Fd read_end(pipefd[0]), write_end(pipefd[1]);
+    const pid_t pid = fork();
+    check(pid >= 0, "fork pending child");
+    if (pid == 0) {
+        if (setsid() < 0)
+            _exit(1);
+        for (;;)
+            pause();
+    }
+    write_end.reset();
+    const size_t index = f.index.at("pending");
+    auto &svc = f.services[index];
+    svc.pid = pid;
+    svc.exec_error = std::move(read_end);
+    svc.start_time_ms = now_ms() - kExecTimeoutMs;
+    f.pids.emplace(pid, index);
+    f.tick();
+    check(svc.stopping && svc.kill_sent && !svc.exec_ok, "pending exec was not timed out");
+    f.until([&] { return svc.pid == 0; });
+    check(svc.failures == 1 && f.svc("dependent").pid == 0, "exec timeout released dependency");
+}
+
 void stubborn_and_tree(const std::string &helper) {
     Fixture f(helper);
     const auto tree = f.add("tree", "tree");
@@ -209,7 +242,7 @@ void stubborn_and_tree(const std::string &helper) {
     pid_t child = 0;
     std::ifstream(tree + "/descendants") >> child;
     f.command("stop tree");
-    f.until([&] { return f.svc("tree").pid == 0; });
+    f.until([&] { return f.svc("tree").pid == 0; }, 6500);
     check(kill(child, 0) < 0 && errno == ESRCH, "descendant survived stop");
     const pid_t old = f.svc("stubborn").pid;
     const auto start = now_ms();
@@ -272,7 +305,7 @@ int main(int argc, char **argv) {
         signal(SIGPIPE, SIG_IGN);
         Fd sfd(setup_signalfd());
         check(sfd.get() >= 0, "signalfd");
-        for (const auto &test : {discovery, lifecycle, backoff, failed_exec_and_fork,
+        for (const auto &test : {discovery, lifecycle, backoff, failed_exec_and_fork, exec_timeout,
                                  stubborn_and_tree, graceful_term, orphan_churn})
             test(argv[1]);
         signal_pid(getpid(), SIGTERM);

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <fstream>
 #include <string>
@@ -57,20 +58,29 @@ inline long long next_backoff(long long previous, long long runtime) {
     return previous == 0 ? 500 : std::min(previous * 2, 30000LL);
 }
 
-inline int setup_signalfd() {
-    sigset_t mask;
+inline void managed_signal_handler(int) {}
+
+inline bool block_managed_signals(sigset_t &mask) {
     sigemptyset(&mask);
     for (int sig : {SIGCHLD, SIGTERM, SIGINT})
         sigaddset(&mask, sig);
     if (sigprocmask(SIG_BLOCK, &mask, nullptr) < 0)
-        return -1;
+        return false;
     struct sigaction action {};
-    action.sa_handler = SIG_DFL;
+    // PID 1 needs a caught disposition; the loop consumes the blocked signals.
+    action.sa_handler = managed_signal_handler;
     sigemptyset(&action.sa_mask);
     for (int sig : {SIGCHLD, SIGTERM, SIGINT}) {
         if (sigaction(sig, &action, nullptr) < 0)
-            return -1;
+            return false;
     }
+    return true;
+}
+
+inline int setup_signalfd() {
+    sigset_t mask;
+    if (!block_managed_signals(mask))
+        return -1;
     return signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
 }
 
@@ -79,6 +89,24 @@ inline bool epoll_add(int epfd, int fd, unsigned events = EPOLLIN) {
     ev.events = events;
     ev.data.fd = fd;
     return epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev) == 0;
+}
+
+inline void watch_exec(int epfd, const Fd &fd) {
+    epoll_event ev{};
+    ev.events = EPOLLIN;
+    ev.data.fd = -fd.get() - 1; // Distinguish pipes from clients even after fd reuse.
+    if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd.get(), &ev) < 0)
+        throw std::runtime_error("cannot watch child exec pipe");
+}
+
+inline constexpr long long kNoDeadline = LLONG_MAX;
+inline constexpr long long kAdoptionCheckMs = 50;
+inline constexpr int kReapBudget = 128;
+
+inline int wait_timeout(long long deadline) {
+    if (deadline == kNoDeadline)
+        return -1;
+    return static_cast<int>(std::clamp(deadline - now_ms(), 0LL, static_cast<long long>(INT_MAX)));
 }
 
 inline bool reset_child_signals() {
@@ -198,11 +226,6 @@ inline std::vector<pid_t> children() {
     return result;
 }
 
-inline void signal_children(int sig) {
-    for (pid_t pid : children())
-        signal_pid(pid, sig);
-}
-
 inline void signal_new_children(int sig, std::set<pid_t> &signalled) {
     for (pid_t pid : children())
         if (signalled.insert(pid).second)
@@ -216,19 +239,23 @@ class ChildReaper {
     ~ChildReaper() noexcept {
         const long long deadline = now_ms() + 1000;
         do {
+            for (int count = 0; count < kReapBudget; ++count) {
+                const pid_t pid = waitpid(-1, nullptr, WNOHANG);
+                if (pid < 0 && errno == EINTR) {
+                    --count;
+                    continue;
+                }
+                if (pid < 0 && errno == ECHILD)
+                    return;
+                if (pid <= 0)
+                    break;
+            }
             try {
                 for (pid_t pid : children()) {
-                    signal_group(pid, SIGKILL);
                     signal_pid(pid, SIGKILL);
                 }
             } catch (...) {
             }
-            pid_t pid;
-            do {
-                pid = waitpid(-1, nullptr, WNOHANG);
-            } while (pid > 0 || (pid < 0 && errno == EINTR));
-            if (pid < 0 && errno == ECHILD)
-                return;
             timespec delay{0, 10000000};
             nanosleep(&delay, nullptr);
         } while (now_ms() < deadline);

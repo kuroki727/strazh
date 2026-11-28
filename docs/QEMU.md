@@ -50,10 +50,14 @@ With identical binaries and Python/zlib implementation, the packer fixes archive
 ordering, timestamps, ownership, inode numbers and gzip metadata. Preserve the
 inputs and hashes; the scripts do not promise a reproducible compiler toolchain.
 
-The VM starts `/etc/myinit/myinit` as PID 1. Stage1 mounts the four filesystems.
-Services `alpha`, `beta` and `probe` exercise dependencies. The probe verifies
-mount types and stop/start/restart convergence, emits `STRAZH_QEMU_PASS`, and
-signals its VM's PID 1 to shut down. The runner requires both the PASS marker and
+The VM starts `/etc/myinit/myinit` as PID 1. A stage1 wrapper creates a child
+that becomes an orphan, then execs the real stage1, which mounts the four
+filesystems. Services `alpha`, `beta` and `probe` exercise dependencies. The probe
+checks PID 1's name, the mount types, adoption and reaping of the stage1 orphan,
+and stop/start/restart convergence with a new leader PID. It also verifies that
+a TERM-ignoring service survives the start of the grace period and is then
+forcibly stopped and reaped. The probe emits `STRAZH_QEMU_PASS` and signals its
+VM's PID 1 to shut down. The runner requires both the PASS marker and
 PID 1's successful reap-only shutdown message. It fails on a FAIL marker, kernel
 panic, premature QEMU exit, or a 120-second timeout. It then terminates QEMU
 because Strazh does not yet issue a physical poweroff syscall.
@@ -64,7 +68,6 @@ For deeper boot testing, edit only a disposable copy of the generated service
 fixture or its packer:
 
 - Make stage1 fail or hang; verify no supervisor starts and PID 1 stays alive.
-- Make a service ignore TERM; verify KILL after the five-second grace.
 - Kill the supervisor inside the VM; verify PID 1 cleans adopted children, does
   not restart duplicate services, and reports runtime failure.
 - Add a dependency cycle or missing dependency; verify startup fails closed.

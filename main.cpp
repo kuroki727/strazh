@@ -15,8 +15,15 @@ int finish(int result) {
     // are implemented, remain quiescent and keep reaping, including on failure.
     std::fprintf(stderr, "[myinit] %s; PID 1 remains in reap-only mode\n",
                  result ? "boot/runtime failure" : "shutdown complete");
+    sigset_t mask;
+    const bool can_wait = block_managed_signals(mask);
     for (;;) {
-        while (waitpid(-1, nullptr, WNOHANG) > 0) {
+        pid_t pid;
+        do {
+            pid = waitpid(-1, nullptr, WNOHANG);
+        } while (pid > 0 || (pid < 0 && errno == EINTR));
+        if (can_wait && (sigwaitinfo(&mask, nullptr) >= 0 || errno == EINTR)) {
+            continue;
         }
         timespec delay{1, 0};
         nanosleep(&delay, nullptr);
@@ -50,11 +57,14 @@ int run(int argc, char **argv) {
         std::perror("spawn stage1");
         return 1;
     }
+    watch_exec(epfd.get(), early.exec_error);
     Child manager;
     bool booted = false, stopping = false, killed = false;
     int result = 0;
     const long long boot_deadline = now_ms() + kBootTimeoutMs;
+    long long manager_exec_deadline = kNoDeadline;
     long long shutdown_deadline = 0;
+    bool more_children = false;
     std::set<pid_t> term_sent;
     auto shutdown = [&] {
         if (stopping)
@@ -71,13 +81,13 @@ int run(int argc, char **argv) {
     };
 
     for (;;) {
+        const long long deadline = stopping
+                                       ? std::min(shutdown_deadline, now_ms() + kAdoptionCheckMs)
+                                       : (booted ? manager_exec_deadline : boot_deadline);
         epoll_event events[4];
-        const int n = epoll_wait(epfd.get(), events, 4, 50);
-        if (n < 0 && errno != EINTR) {
-            std::perror("epoll_wait");
-            result = 1;
-            shutdown();
-        }
+        const int n = epoll_wait(epfd.get(), events, 4, more_children ? 0 : wait_timeout(deadline));
+        if (n < 0 && errno != EINTR)
+            throw std::runtime_error("epoll_wait failed");
         signalfd_siginfo info{};
         for (int count = 0; count < 64; ++count) {
             const ssize_t r = read(sfd.get(), &info, sizeof(info));
@@ -97,14 +107,17 @@ int run(int argc, char **argv) {
         }
         if (early.exec_error.get() >= 0)
             exec_result(early.exec_error);
-        if (manager.exec_error.get() >= 0)
-            exec_result(manager.exec_error);
+        if (manager.exec_error.get() >= 0 && exec_result(manager.exec_error) != 0)
+            manager_exec_deadline = kNoDeadline;
         bool no_children = false;
-        for (;;) {
+        more_children = true;
+        for (int count = 0; count < kReapBudget; ++count) {
             int status = 0;
             const pid_t pid = waitpid(-1, &status, WNOHANG);
-            if (pid < 0 && errno == EINTR)
+            if (pid < 0 && errno == EINTR) {
+                --count;
                 continue;
+            }
             if (pid < 0 && errno == ECHILD)
                 no_children = true;
             else if (pid < 0) {
@@ -112,8 +125,11 @@ int run(int argc, char **argv) {
                 result = 1;
                 shutdown();
             }
-            if (pid <= 0)
+            if (pid <= 0) {
+                more_children = false;
                 break;
+            }
+            term_sent.erase(pid);
             if (pid == early.pid) {
                 early.pid = -1;
                 if (!stopping) {
@@ -143,12 +159,20 @@ int run(int argc, char **argv) {
             result = 1;
             shutdown();
         }
+        if (!stopping && now_ms() >= manager_exec_deadline) {
+            std::fprintf(stderr, "[myinit] supervisor exec timeout\n");
+            result = 1;
+            shutdown();
+        }
         if (!stopping && booted && manager.pid < 0) {
             manager = spawn(supervisor, services);
             if (manager.pid < 0) {
                 std::perror("spawn supervisor");
                 result = 1;
                 shutdown();
+            } else {
+                watch_exec(epfd.get(), manager.exec_error);
+                manager_exec_deadline = now_ms() + kBootTimeoutMs;
             }
         }
         if (stopping) {
@@ -156,10 +180,8 @@ int run(int argc, char **argv) {
             // descendants. Never broadcast to unrelated host processes.
             if (manager.pid < 0) {
                 try {
-                    if (killed)
-                        signal_children(SIGKILL);
-                    else
-                        signal_new_children(SIGTERM, term_sent);
+                    if (!no_children)
+                        signal_new_children(killed ? SIGKILL : SIGTERM, term_sent);
                 } catch (const std::exception &e) {
                     std::fprintf(stderr, "[myinit] %s\n", e.what());
                 }
@@ -172,6 +194,7 @@ int run(int argc, char **argv) {
                     return 1;
                 }
                 killed = true;
+                term_sent.clear();
                 signal_pid(early.pid, SIGKILL);
                 signal_group(early.pid, SIGKILL);
                 signal_pid(manager.pid, SIGKILL);

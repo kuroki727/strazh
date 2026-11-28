@@ -9,6 +9,8 @@ v0.1.0 is the first experimental MVP release. Production readiness and
 compatibility with other init systems are not claimed. See [CHANGELOG.md](CHANGELOG.md),
 [the final audit](docs/RELEASE-AUDIT.md), [validation results](docs/VALIDATION.md),
 and [VM instructions](docs/QEMU.md).
+The [core hardening report](docs/CORE-HARDENING.md) records the follow-up audit,
+tests and idle measurements.
 
 ## Minimalist philosophy
 
@@ -40,13 +42,17 @@ measured reductions in overhead take priority over convenience features.
 
 All exec children receive default signal dispositions and an empty signal mask.
 A CLOEXEC pipe reports setup/exec failures without blocking the supervisor.
+The loops wait for signal, exec and socket events or the next deadline.
 Unexpected supervisor exit is fatal: PID 1 stops adopted children and does not
 restart over potentially surviving services. This avoids duplicate instances and
 supervisor restart loops; automatic supervisor recovery is deferred.
 
-TERM and INT both request shutdown. Services get a five-second TERM grace,
-then KILL and a one-second reap deadline. PID 1 allows eight seconds for graceful
-shutdown, then one second after KILL. Final exception cleanup can take another
+TERM and INT both request shutdown. The supervisor sends TERM to service groups
+in reverse dependency order, with a shared five-second grace period. Group
+members keep that grace period even if their leader exits early. The supervisor
+then sends KILL where needed and allows one second for reaping. An explicit
+stop or restart uses the same per-group deadlines. PID 1 allows eight seconds
+for graceful shutdown, then one second after KILL. Final exception cleanup can take another
 second. No blocking waitpid is used. Unkillable kernel tasks produce an error;
 these are deadlines for userspace policy, not real-time kernel guarantees.
 
@@ -113,6 +119,7 @@ Default layout:
 /etc/sv/example/
   run       executable regular file, or symlink to one
   after     optional regular text file, at most 64 KiB
+  critical  optional regular marker file
 ```
 
 Names are 1–128 ASCII letters, digits, dots, underscores or hyphens and may not
@@ -140,15 +147,23 @@ before any services start. Independent services use deterministic name order.
 
 Dependencies gate each new start until their leaders have successfully exec'd
 and are running. Failed, stopped or stopping dependencies keep a service
-`blocked`. **Exec success is not application readiness.** A later dependency loss
-does not stop already running dependents. Stop/start commands do not recursively
+`blocked`. Child setup and exec have a 30-second deadline. The `running` state
+denotes successful exec. Applications manage their own readiness. Already
+running dependents continue after a dependency loss. Stop/start commands do not recursively
 change dependency state; start prerequisites explicitly when needed.
 
-Every unrequested leader exit, including exit code zero, restarts with delays of
-500 ms, 1 s, 2 s, 4 s, up to 30 s. A run lasting at least 30 s resets the next
-delay to 500 ms. Fork/pipe failures also back off. A process-group slot is retained
-until its leader is reaped and the old group disappears. Remaining group members
-are killed when the foreground leader exits.
+Unrequested exits, including exit code zero, and launch failures count toward a
+restart budget. The four retries wait 500 ms, 1 s, 2 s and 4 s. The fifth
+failure leaves the service in `failed` until `svctl restart` or an explicit
+stop/start. A leader that runs for at least 30 seconds after exec resets the
+failure count before its next exit is counted. An empty `critical` marker makes
+budget exhaustion trigger bounded shutdown of the entire supervisor with an
+error. PID 1 cleans up adopted processes and enters reap-only mode.
+
+The supervisor waits for the old leader and group to clear before starting a
+replacement. On an unexpected leader exit it kills the old group immediately.
+A group that survives the KILL deadline triggers supervisor failure so that
+PID 1 can take over cleanup.
 
 ## Control interface
 
@@ -160,8 +175,8 @@ svctl restart example
 STRAZH_SOCKET=/absolute/private/control.sock svctl status
 ```
 
-`status` reports `starting`, `running`, `stopping`, `disabled`, `blocked`, or
-`stopped`, with PID where applicable, backoff and next-start delay.
+`status` reports `starting`, `running`, `stopping`, `disabled`, `blocked`,
+`stopped`, or `failed`, with PID where applicable, backoff and next-start delay.
 
 Commands acknowledge the desired state with `OK`; they do not wait for convergence.
 Check status to confirm completion. `start` is idempotent and does not clear an

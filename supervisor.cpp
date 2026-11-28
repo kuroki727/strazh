@@ -11,10 +11,12 @@ using namespace strazh;
 
 constexpr long long kShutdownGraceMs = 5000;
 constexpr long long kKillGraceMs = 1000;
+constexpr long long kExecTimeoutMs = 30000;
+constexpr unsigned kFailureLimit = 5;
 
 struct ServiceState {
     std::string name;
-    std::string run_path;
+    std::string directory;
     std::vector<std::string> after;
     pid_t pid = 0; // process group ID; retained until leader reaped AND group gone
     Fd exec_error;
@@ -22,32 +24,46 @@ struct ServiceState {
     long long next_start_ms = 0;
     long long backoff_ms = 0;
     long long stop_deadline_ms = 0;
+    unsigned failures = 0;
+    bool critical = false;
     bool disabled = false;
     bool manual_action = false;
     bool stopping = false;
     bool reaped = false;
     bool exec_ok = false;
+    bool kill_sent = false;
 };
 
 std::vector<std::string> read_after_file(const std::string &path) {
     std::vector<std::string> deps;
-    struct stat st {};
-    if (stat(path.c_str(), &st) < 0) {
+    Fd fd(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    if (fd.get() < 0) {
         if (errno == ENOENT)
             return deps;
+        throw std::runtime_error("cannot open " + path);
+    }
+    constexpr size_t limit = 65536;
+    struct stat st {};
+    if (fstat(fd.get(), &st) < 0)
         throw std::runtime_error("cannot inspect " + path);
-    }
-    if (!S_ISREG(st.st_mode) || st.st_size > 65536)
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > static_cast<off_t>(limit))
         throw std::runtime_error("after must be a regular file of at most 64 KiB");
-    std::ifstream f(path);
-    if (!f) {
-        if (std::filesystem::exists(path))
-            throw std::runtime_error("cannot read " + path);
-        return deps;
+    std::string content;
+    content.reserve(static_cast<size_t>(st.st_size));
+    char buffer[4096];
+    for (;;) {
+        const ssize_t n = read(fd.get(), buffer, sizeof(buffer));
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0)
+            throw std::runtime_error("error reading " + path);
+        if (n == 0)
+            break;
+        if (content.size() + static_cast<size_t>(n) > limit)
+            throw std::runtime_error("after file too large");
+        content.append(buffer, static_cast<size_t>(n));
     }
-    if (std::filesystem::file_size(path) > 65536)
-        throw std::runtime_error("after file too large");
-
+    std::istringstream f(std::move(content));
     std::string line;
     while (std::getline(f, line)) {
         size_t start = line.find_first_not_of(" \t\r\n");
@@ -59,11 +75,10 @@ std::vector<std::string> read_after_file(const std::string &path) {
             continue;
         if (!valid_name(line))
             throw std::runtime_error("invalid dependency in " + path);
-        if (std::find(deps.begin(), deps.end(), line) == deps.end())
-            deps.push_back(line);
+        deps.push_back(std::move(line));
     }
-    if (f.bad())
-        throw std::runtime_error("error reading " + path);
+    std::sort(deps.begin(), deps.end());
+    deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
     return deps;
 }
 
@@ -94,17 +109,30 @@ std::vector<ServiceState> discover_services(const std::string &services_dir) {
 
         std::string run_path = services_dir + "/" + name + "/run";
         struct stat st {};
-        if (stat(run_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
-            continue;
+        if (stat(run_path.c_str(), &st) < 0) {
+            if (errno == ENOENT || errno == ENOTDIR)
+                continue;
+            throw std::runtime_error("cannot inspect " + run_path);
         }
-        if (access(run_path.c_str(), X_OK) != 0) {
+        if (!S_ISREG(st.st_mode))
             continue;
+        if (access(run_path.c_str(), X_OK) != 0) {
+            if (errno == EACCES || errno == ENOENT || errno == ENOTDIR)
+                continue;
+            throw std::runtime_error("cannot check execute permission for " + run_path);
         }
 
         ServiceState svc;
         svc.name = name;
-        svc.run_path = run_path;
-        svc.after = read_after_file(services_dir + "/" + name + "/after");
+        svc.directory = services_dir + "/" + name;
+        svc.after = read_after_file(svc.directory + "/after");
+        if (stat((svc.directory + "/critical").c_str(), &st) == 0) {
+            if (!S_ISREG(st.st_mode))
+                throw std::runtime_error(svc.name + ": critical must be a regular file");
+            svc.critical = true;
+        } else if (errno != ENOENT) {
+            throw std::runtime_error(svc.name + ": cannot inspect critical marker");
+        }
         services.push_back(std::move(svc));
         if (services.size() > 4096)
             throw std::runtime_error("too many services (maximum 4096)");
@@ -185,34 +213,44 @@ bool dependencies_ready(const ServiceState &svc, const std::vector<ServiceState>
     return true;
 }
 
+void record_failure(ServiceState &svc, long long runtime) {
+    if (runtime >= 30000)
+        svc.failures = 0;
+    ++svc.failures;
+    svc.backoff_ms = next_backoff(svc.backoff_ms, runtime);
+    svc.next_start_ms = now_ms() + svc.backoff_ms;
+    if (svc.failures == kFailureLimit)
+        std::fprintf(stderr, "[supervisor] %s exhausted its restart budget\n", svc.name.c_str());
+}
+
 bool spawn_service(ServiceState &svc) {
-    const std::string cwd = std::filesystem::path(svc.run_path).parent_path().string();
-    Child child = spawn(svc.run_path.c_str(), nullptr, cwd.c_str());
+    const std::string run_path = svc.directory + "/run";
+    Child child = spawn(run_path.c_str(), nullptr, svc.directory.c_str());
     if (child.pid < 0) {
         std::perror("spawn service");
-        svc.backoff_ms = next_backoff(svc.backoff_ms, 0);
-        svc.next_start_ms = now_ms() + svc.backoff_ms;
+        record_failure(svc, 0);
         return false;
     }
     svc.pid = child.pid;
     svc.exec_error = std::move(child.exec_error);
     svc.start_time_ms = now_ms();
-    svc.reaped = svc.stopping = svc.exec_ok = false;
+    svc.reaped = svc.stopping = svc.exec_ok = svc.kill_sent = false;
     std::fprintf(stderr, "[supervisor] started %s pid=%d\n", svc.name.c_str(), svc.pid);
     return true;
 }
 
-void request_stop(ServiceState &svc) {
+void request_stop(ServiceState &svc, long long deadline = now_ms() + kShutdownGraceMs) {
     if (!svc.pid || svc.stopping || svc.reaped)
         return;
     svc.stopping = true;
-    svc.stop_deadline_ms = now_ms() + kShutdownGraceMs;
+    svc.stop_deadline_ms = deadline;
     signal_child_group(svc.pid, SIGTERM);
 }
 
 std::string build_status_report(const std::vector<ServiceState> &services,
                                 const std::map<std::string, size_t> &index) {
     std::string out = "OK\n";
+    const auto now = now_ms();
     for (const auto &svc : services) {
         out += svc.name + ": ";
         if (svc.pid) {
@@ -220,12 +258,15 @@ std::string build_status_report(const std::vector<ServiceState> &services,
             out += " pid=" + std::to_string(svc.pid);
         } else if (svc.disabled)
             out += "disabled";
+        else if (svc.failures >= kFailureLimit)
+            out += "failed";
         else if (!dependencies_ready(svc, services, index))
             out += "blocked";
         else
             out += "stopped";
-        out += " backoff_ms=" + std::to_string(svc.backoff_ms) +
-               " next_start_in_ms=" + std::to_string(std::max(0LL, svc.next_start_ms - now_ms())) +
+        out += " backoff_ms=" + std::to_string(svc.backoff_ms) + " next_start_in_ms=" +
+               std::to_string(
+                   svc.failures >= kFailureLimit ? 0 : std::max(0LL, svc.next_start_ms - now)) +
                "\n";
     }
     if (services.empty())
@@ -259,15 +300,14 @@ std::string handle_command(const std::string &line, std::vector<ServiceState> &s
     } else if (cmd == "restart") {
         svc.disabled = false;
         svc.manual_action = true;
-        if (svc.pid)
-            request_stop(svc);
-        else {
-            svc.backoff_ms = 0;
-            svc.next_start_ms = now_ms();
-        }
+        svc.failures = 0;
+        svc.backoff_ms = 0;
+        svc.next_start_ms = now_ms();
+        request_stop(svc);
     } else if (svc.disabled) {
         svc.disabled = false;
         svc.manual_action = true;
+        svc.failures = 0;
         svc.backoff_ms = 0;
         svc.next_start_ms = now_ms();
     }
@@ -275,79 +315,144 @@ std::string handle_command(const std::string &line, std::vector<ServiceState> &s
     return "OK\n";
 }
 
-bool reap_services(std::vector<ServiceState> &services, std::map<pid_t, size_t> &pids) {
-    for (;;) {
-        int status;
-        const pid_t pid = waitpid(-1, &status, WNOHANG);
-        if (pid < 0 && errno == EINTR)
-            continue;
-        if (pid < 0 && errno != ECHILD) {
-            std::perror("waitpid");
-            return false;
+enum class Reap { children, empty, more };
+
+Reap reap_services(std::vector<ServiceState> &services, std::map<pid_t, size_t> &pids,
+                   std::set<pid_t> &term_sent) {
+    for (int count = 0; count < kReapBudget; ++count) {
+        siginfo_t info{};
+        int waited;
+        do {
+            waited = waitid(P_ALL, 0, &info, WEXITED | WNOHANG | WNOWAIT);
+        } while (waited < 0 && errno == EINTR);
+        if (waited < 0 && errno == ECHILD)
+            return Reap::empty;
+        if (waited < 0)
+            throw std::runtime_error("waitid failed");
+        if (info.si_pid == 0)
+            return Reap::children;
+        const auto it = pids.find(info.si_pid);
+        if (it != pids.end() && !services[it->second].stopping) {
+            // The waitable leader still pins its PID during this group signal.
+            signal_group(info.si_pid, SIGKILL);
         }
-        if (pid <= 0)
-            break;
-        const auto it = pids.find(pid);
+        int status;
+        pid_t pid;
+        do {
+            pid = waitpid(info.si_pid, &status, WNOHANG);
+        } while (pid < 0 && errno == EINTR);
+        if (pid != info.si_pid)
+            throw std::runtime_error("cannot reap waitable child");
+        term_sent.erase(pid);
         if (it == pids.end())
             continue;
         auto &svc = services[it->second];
         pids.erase(it);
         svc.reaped = true;
+        const auto runtime = svc.exec_ok ? now_ms() - svc.start_time_ms : 0;
         svc.exec_ok = false;
         if (svc.exec_error.get() >= 0)
             exec_result(svc.exec_error);
-        // The foreground leader is gone. Remove remaining members before
-        // allowing another instance to start, including on natural exits.
-        signal_group(svc.pid, SIGKILL);
-        svc.stop_deadline_ms = now_ms() + kKillGraceMs;
+        if (!svc.stopping) {
+            svc.kill_sent = true;
+            svc.stop_deadline_ms = now_ms() + kKillGraceMs;
+        }
         if (svc.manual_action) {
             svc.manual_action = false;
             svc.backoff_ms = 0;
             svc.next_start_ms = now_ms();
         } else {
-            svc.backoff_ms = next_backoff(svc.backoff_ms, now_ms() - svc.start_time_ms);
-            svc.next_start_ms = now_ms() + svc.backoff_ms;
+            record_failure(svc, runtime);
         }
         std::fprintf(stderr, "[supervisor] exited %s exit_code=%d signal=%d backoff_ms=%lld\n",
                      svc.name.c_str(), WIFEXITED(status) ? WEXITSTATUS(status) : -1,
                      WIFSIGNALED(status) ? WTERMSIG(status) : 0, svc.backoff_ms);
     }
-    return true;
+    return Reap::more;
 }
 
-void update_services(std::vector<ServiceState> &services) {
+void kill_service_group(const ServiceState &svc) {
+    if (!svc.pid)
+        return;
+    if (!svc.reaped) {
+        signal_child_group(svc.pid, SIGKILL);
+        return;
+    }
+    // A waitable adopted member keeps the group identifiable after leader exit.
+    // Never send a signal based only on an old numeric group ID.
+    for (pid_t child : children()) {
+        if (getpgid(child) == svc.pid) {
+            signal_group(svc.pid, SIGKILL);
+            return;
+        }
+    }
+}
+
+long long update_services(std::vector<ServiceState> &services) {
+    long long deadline = kNoDeadline;
     for (auto &svc : services) {
         if (!svc.pid)
             continue;
         if (!svc.reaped && svc.exec_error.get() >= 0) {
             const int state = exec_result(svc.exec_error);
             svc.exec_ok = state == 1;
-            if (state < 0)
-                signal_pid(svc.pid, SIGKILL);
+            const auto exec_deadline = svc.start_time_ms + kExecTimeoutMs;
+            if (svc.exec_ok)
+                svc.start_time_ms = now_ms();
+            if (!svc.stopping && (state < 0 || (state == 0 && now_ms() >= exec_deadline))) {
+                if (state == 0)
+                    std::fprintf(stderr, "[supervisor] %s exec timeout\n", svc.name.c_str());
+                svc.stopping = svc.kill_sent = true;
+                kill_service_group(svc);
+                svc.stop_deadline_ms = now_ms() + kKillGraceMs;
+            } else if (!svc.stopping && state == 0) {
+                deadline = std::min(deadline, exec_deadline);
+            }
         }
         if (svc.reaped && !group_exists(svc.pid)) {
             svc.pid = 0;
             svc.stopping = false;
-        } else if ((svc.stopping || svc.reaped) && now_ms() >= svc.stop_deadline_ms) {
-            signal_group(svc.pid, SIGKILL);
-            if (!svc.reaped)
-                signal_pid(svc.pid, SIGKILL);
-            // No blocking waitpid, even for uninterruptible kernel sleep.
+        } else if (svc.stopping || svc.reaped) {
+            if (now_ms() >= svc.stop_deadline_ms) {
+                if (svc.kill_sent)
+                    throw std::runtime_error(svc.name + ": process group survived SIGKILL");
+                kill_service_group(svc);
+                svc.kill_sent = true;
+                svc.stop_deadline_ms = now_ms() + kKillGraceMs;
+            }
+            deadline = std::min(deadline, svc.stop_deadline_ms);
         }
     }
+    return deadline;
 }
 
-void start_services(std::vector<ServiceState> &services, const std::map<std::string, size_t> &index,
-                    std::map<pid_t, size_t> &pids) {
+long long start_services(std::vector<ServiceState> &services,
+                         const std::map<std::string, size_t> &index, std::map<pid_t, size_t> &pids,
+                         int epfd = -1) {
+    long long deadline = kNoDeadline;
     for (size_t i = 0; i < services.size(); ++i) {
         auto &svc = services[i];
-        if (!svc.pid && !svc.disabled && now_ms() >= svc.next_start_ms &&
-            dependencies_ready(svc, services, index)) {
+        if (svc.pid && svc.stopping)
+            deadline = std::min(deadline, svc.stop_deadline_ms);
+        if (svc.pid || svc.disabled || svc.failures >= kFailureLimit ||
+            !dependencies_ready(svc, services, index))
+            continue;
+        if (now_ms() >= svc.next_start_ms) {
             svc.manual_action = false;
-            if (spawn_service(svc))
+            if (spawn_service(svc)) {
                 pids[svc.pid] = i;
+                if (epfd >= 0)
+                    watch_exec(epfd, svc.exec_error);
+                deadline = std::min(deadline, svc.start_time_ms + kExecTimeoutMs);
+                continue;
+            }
         }
+        if (svc.failures < kFailureLimit)
+            deadline = std::min(deadline, svc.next_start_ms);
+        else if (svc.critical)
+            break;
     }
+    return deadline;
 }
 
 int run(int argc, char **argv) {
@@ -366,8 +471,13 @@ int run(int argc, char **argv) {
     struct GroupCleanup {
         std::vector<ServiceState> &services;
         ~GroupCleanup() {
-            for (auto &svc : services)
-                signal_group(svc.pid, SIGKILL);
+            for (const auto &svc : services) {
+                try {
+                    kill_service_group(svc);
+                } catch (...) {
+                    // ChildReaper still attempts cleanup of adopted children.
+                }
+            }
         }
     } group_cleanup{services};
     std::map<std::string, size_t> index;
@@ -396,12 +506,25 @@ int run(int argc, char **argv) {
         shutting_down = true;
         shutdown_deadline = now_ms() + kShutdownGraceMs;
         for (auto it = services.rbegin(); it != services.rend(); ++it) {
-            request_stop(*it);
-            if (it->pid > 0)
-                term_sent.insert(it->pid);
+            if (it->pid && !it->reaped)
+                it->manual_action = true;
+            request_stop(*it, shutdown_deadline);
+        }
+    };
+    auto check_critical = [&] {
+        for (const auto &svc : services) {
+            if (svc.critical && svc.failures >= kFailureLimit) {
+                if (!result)
+                    std::fprintf(stderr, "[supervisor] critical service failed: %s\n",
+                                 svc.name.c_str());
+                result = 1;
+                shutdown();
+                break;
+            }
         }
     };
 
+    long long deadline = now_ms(); // Prime the first service starts.
     for (;;) {
         if (accept_resume_ms && now_ms() >= accept_resume_ms) {
             accept_resume_ms = 0;
@@ -411,12 +534,9 @@ int run(int argc, char **argv) {
             }
         }
         epoll_event events[32];
-        const int n = epoll_wait(epfd.get(), events, 32, 50);
-        if (n < 0 && errno != EINTR) {
-            std::perror("epoll_wait");
-            result = 1;
-            shutdown();
-        }
+        const int n = epoll_wait(epfd.get(), events, 32, wait_timeout(deadline));
+        if (n < 0 && errno != EINTR)
+            throw std::runtime_error("epoll_wait failed");
         // Drain signals before commands or timers. Reap regardless of coalesced
         // SIGCHLD notifications; a signal does not correspond to exactly one child.
         signalfd_siginfo si{};
@@ -436,11 +556,11 @@ int run(int argc, char **argv) {
             if (si.ssi_signo == SIGTERM || si.ssi_signo == SIGINT)
                 shutdown();
         }
-        if (!reap_services(services, pids)) {
-            result = 1;
-            shutdown();
-        }
-        update_services(services);
+        const auto reaped = reap_services(services, pids, term_sent);
+        check_critical();
+        deadline = update_services(services);
+        if (reaped == Reap::more)
+            deadline = now_ms();
 
         for (int i = 0; i < n; ++i) {
             const int fd = events[i].data.fd;
@@ -479,7 +599,7 @@ int run(int argc, char **argv) {
             if (it == clients.end())
                 continue;
             auto &client = it->second;
-            bool close_client = (events[i].events & EPOLLERR) != 0;
+            bool close_client = now_ms() >= client.deadline || (events[i].events & EPOLLERR) != 0;
             if (!close_client) {
                 close_client = !pump_client(client, [&](const std::string &line) {
                     return handle_command(line, services, index, shutting_down);
@@ -501,16 +621,20 @@ int run(int argc, char **argv) {
             if (now_ms() >= it->second.deadline) {
                 epoll_ctl(epfd.get(), EPOLL_CTL_DEL, it->first, nullptr);
                 it = clients.erase(it);
-            } else
+            } else {
+                deadline = std::min(deadline, it->second.deadline);
                 ++it;
+            }
+        }
+        if (accept_resume_ms)
+            deadline = std::min(deadline, accept_resume_ms);
+        if (!shutting_down) {
+            deadline = std::min(deadline, start_services(services, index, pids, epfd.get()));
+            check_critical();
         }
         // Deadlines are checked on every turn, even with constant client traffic.
         if (shutting_down) {
-            if (killed)
-                signal_children(SIGKILL);
-            else
-                signal_new_children(SIGTERM, term_sent);
-            if (pids.empty() && children().empty())
+            if (pids.empty() && reaped == Reap::empty)
                 return result;
             if (now_ms() >= shutdown_deadline) {
                 if (killed) {
@@ -518,14 +642,21 @@ int run(int argc, char **argv) {
                     return 1;
                 }
                 killed = true;
-                for (auto &svc : services)
-                    signal_group(svc.pid, SIGKILL);
-                signal_children(SIGKILL);
+                term_sent.clear();
                 shutdown_deadline = now_ms() + kKillGraceMs;
             }
-            continue;
+            for (pid_t child : children()) {
+                const pid_t group = getpgid(child);
+                const bool managed =
+                    pids.count(child) || (group > 0 && std::any_of(services.begin(), services.end(),
+                                                                   [group](const auto &svc) {
+                                                                       return svc.pid == group;
+                                                                   }));
+                if (!managed && term_sent.insert(child).second)
+                    signal_pid(child, killed ? SIGKILL : SIGTERM);
+            }
+            deadline = std::min({deadline, shutdown_deadline, now_ms() + kAdoptionCheckMs});
         }
-        start_services(services, index, pids);
     }
 }
 } // namespace
